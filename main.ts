@@ -1095,8 +1095,8 @@ function solveAll(cubes) {
     }
   }
 
-  // 2. Deterministic weighted node budget over Rounds C, D, E (wall-time calibrated)
-  const BUDGET = 150_000_000;
+  // 2. Deterministic weighted node budget over Rounds C, D, E (wall-time calibrated for Docker Node 22)
+  const BUDGET = 132_000_000;
   gNodes = 0;
   const totalSteps = SHELLS.length * 6;
   const nextStep = new Int32Array(states.length).fill(15 * 6);

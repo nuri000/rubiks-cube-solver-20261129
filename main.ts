@@ -1,6 +1,8 @@
-// 16-sym Exact-B8 (Bloom4-7 + 1-bit Le8) + 16-sym cornerDist & cornerG1[0..4] + G1-MITM(7) + 6-view G1-Sandwich solver.
+// 16-sym Exact-B8 (Bloom4-7 + 1-bit Le8) + 16-sym cornerG1[2..4] + G1-MITM(7) + 6-view G1-Sandwich solver.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+const T_START = performance.now();
+const EMERGENCY_MS = 53_000;
 
 const FACES = 'URFDLB';
 const BASIC_CP = [[3,0,1,2,4,5,6,7],[4,1,2,0,7,5,6,3],[1,5,2,3,0,4,6,7],[0,1,2,3,5,6,7,4],[0,2,6,3,4,1,5,7],[0,1,3,7,4,5,2,6]];
@@ -277,17 +279,18 @@ const p2CpSl = new Uint8Array(40320 * 24);
 const p2EpSl = new Uint8Array(40320 * 24);
 const p2CpMin = new Uint8Array(40320).fill(255);
 
-// 16-sym exact 3x3x3 corner distance tables (2.89 MB each, exact 0..8 / G1-restricted 0..7)
+// 16-sym exact 3x3x3 G1-restricted corner distance tables for maxD2 in {2,3,4} (2.89 MB each)
 const N_CP_SYM = 2768;
 const cpRawToSym = new Int32Array(40320).fill(-1);
-const cornerDist = new Uint8Array((N_CP_SYM * 2187 + 1) >> 1);
-const cornerG1 = Array.from({ length: 5 }, () => new Uint8Array((N_CP_SYM * 2187 + 1) >> 1));
+const cornerG1 = Array.from({ length: 3 }, () => new Uint8Array((N_CP_SYM * 2187 + 1) >> 1));
 
 const VALID_MOVES = new Uint8Array(7 * 18);
 const VALID_LEN = new Uint8Array(7);
 const NON_G1_VALID = new Uint8Array(7 * 8);
 const NON_G1_LEN = new Uint8Array(7);
 const MOVE_FACE = new Uint8Array(18);
+const SYM_VAL_SM = new Uint8Array(16 * 7 * 18);
+const SYM_NG1_SM = new Uint8Array(16 * 7 * 8);
 for (let m = 0; m < 18; m++) MOVE_FACE[m] = (m / 3) | 0;
 for (let lf = 0; lf < 7; lf++) {
   let n1 = 0, n2 = 0;
@@ -298,6 +301,10 @@ for (let lf = 0; lf < 7; lf++) {
     if (MOVE_TO_G1[m] < 0) NON_G1_VALID[lf * 8 + n2++] = m;
   }
   VALID_LEN[lf] = n1; NON_G1_LEN[lf] = n2;
+  for (let s = 0; s < 16; s++) {
+    for (let i = 0; i < n1; i++) SYM_VAL_SM[(s * 7 + lf) * 18 + i] = SYM_MOVE[s * 18 + VALID_MOVES[lf * 18 + i]];
+    for (let i = 0; i < n2; i++) SYM_NG1_SM[(s * 7 + lf) * 8 + i] = SYM_MOVE[s * 18 + NON_G1_VALID[lf * 8 + i]];
+  }
 }
 
 const G1_DEPTH = 7;
@@ -482,7 +489,7 @@ function initTables() {
     p2CpMin[cp] = mn;
   }
 
-  // 16-sym 3x3x3 corner distance table (exact 0..8, unmarked = 9)
+  // 16-sym G1-restricted cornerG1[2..4]: exact P1 moves to reach (tw=0, p2CpMin<=k) ending in a non-G1 move
   {
     const cpSymToRaw = new Uint16Array(N_CP_SYM), cpSymSelf = new Uint16Array(N_CP_SYM);
     let nCp = 0;
@@ -502,43 +509,10 @@ function initTables() {
       const mb = cpSymToRaw[i] * 18, sb = i * 18;
       for (let m = 0; m < 18; m++) cpSymMove[sb + m] = cpRawToSym[cpMove18[mb + m]];
     }
-    cornerDist.fill(0x99);
-    const setC = (idx, v) => { const bi = idx >> 1; cornerDist[bi] = (idx & 1) ? ((cornerDist[bi] & 0x0f) | (v << 4)) : ((cornerDist[bi] & 0xf0) | v); };
-    setC(0, 0);
-    let cf = new Int32Array([0]);
-    for (let dep = 0; dep < 8; dep++) {
-      const nd = dep + 1, store = dep < 7;
-      let cap = store ? Math.min(cf.length * 14 + 64, 500000) : 0;
-      let nxt = store ? new Int32Array(cap) : null, nLen = 0;
-      const push = (idx) => {
-        if (nLen === cap) { cap = (cap * 1.5) | 0; const t = new Int32Array(cap); t.set(nxt); nxt = t; }
-        nxt[nLen++] = idx;
-      };
-      for (let fi = 0; fi < cf.length; fi++) {
-        const st = cf[fi], cCls = (st / 2187) | 0, tw = st - cCls * 2187;
-        const cb = cCls * 18, tb = tw * 18;
-        for (let m = 0; m < 18; m++) {
-          const nCp = cpSymMove[cb + m], nCls = nCp >> 4, si = nCp & 15;
-          const nTw = twistConj[(twistMove[tb + m] << 4) | si];
-          const nIdx = nCls * 2187 + nTw;
-          if (((cornerDist[nIdx >> 1] >> ((nIdx & 1) << 2)) & 15) === 9) {
-            setC(nIdx, nd); if (store) push(nIdx);
-            const self = cpSymSelf[nCls];
-            if (self !== 1) for (let k = 1; k < 16; k++) if (self & (1 << k)) {
-              const sIdx = nCls * 2187 + twistConj[(nTw << 4) | k];
-              if (((cornerDist[sIdx >> 1] >> ((sIdx & 1) << 2)) & 15) === 9) { setC(sIdx, nd); if (store) push(sIdx); }
-            }
-          }
-        }
-      }
-      if (store) cf = nxt.subarray(0, nLen);
-    }
-
-    // Build G1-restricted cornerG1[0..4]: exact P1 moves to reach (tw=0, p2CpMin<=k) ending in a non-G1 move
     const NON_G1 = [3, 5, 6, 8, 12, 14, 15, 17];
     const ALL_18 = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17];
-    for (let k = 0; k <= 4; k++) {
-      const tbl = cornerG1[k];
+    for (let k = 2; k <= 4; k++) {
+      const tbl = cornerG1[k - 2];
       tbl.fill(0x99);
       const setG = (idx, v) => { const bi = idx >> 1; tbl[bi] = (idx & 1) ? ((tbl[bi] & 0x0f) | (v << 4)) : ((tbl[bi] & 0xf0) | v); };
       const seed = [];
@@ -753,7 +727,13 @@ function unmapViewSol(p1, p1Len, p2, bRev, bLen, ax, inv) {
 
 let curSt, curV, curAx = 0, curInv = 0, curBLen = 0, curBIdx = 0, curForcePly = -1;
 let curMaxD1 = 24, curD1Min = 0, curD1Max = 8, curBTarget = 0;
-let gNodes = 0, gNodeLimit = 0;
+let gNodes = 0, gNodeLimit = 0, gNextChk = 131072, gAbort = false;
+
+function checkEmergency() {
+  gNextChk = gNodes + 131072;
+  if (performance.now() - T_START >= EMERGENCY_MS) { gAbort = true; gNodeLimit = 0; return true; }
+  return false;
+}
 
 function recordCandidate(st, sol) {
   if (sol.length >= st.bestLen) return;
@@ -816,52 +796,38 @@ function checkG1Leaf(len, cp1, lf, tm) {
   }
 }
 
-function p1Dfs(fCls, fSym, tw, cp, rem, lf, depth, tm) {
+function p1Dfs(fCls, fSym, twSym, cp, rem, lf, depth, tm) {
   if (rem === 0) {
-    if (fCls === 0 && tw === 0) checkG1Leaf(depth, cp, lf < 6 ? lf : -1, tm);
+    if (fCls === 0 && twSym === 0) checkG1Leaf(depth, cp, lf < 6 ? lf : -1, tm);
     return;
   }
 
-  const cLim = curMaxD1 - depth;
-  const maxD2 = cLim - rem;
+  const maxD2 = curMaxD1 - depth - rem;
   if (maxD2 < 0) return;
-  if (maxD2 <= 4) {
-    if (rem <= (maxD2 <= 3 ? 7 : 6)) {
-      const tbl = cornerG1[maxD2];
-      if (tm & 1) {
-        const pk1 = cpRawToSym[cp], i1 = (pk1 >> 4) * 2187 + twistConj[(tw << 4) | (pk1 & 15)];
-        if (((tbl[i1 >> 1] >> ((i1 & 1) << 2)) & 15) > rem) {
-          tm &= 2;
-          if (tm === 0) return;
-        }
-      }
-      if (tm === 2) {
-        const pk2 = cpRawToSym[cpLeftM2[curBIdx * 40320 + cp]], i2 = (pk2 >> 4) * 2187 + twistConj[(tw << 4) | (pk2 & 15)];
-        if (((tbl[i2 >> 1] >> ((i2 & 1) << 2)) & 15) > rem) return;
-      }
-    }
-  } else if (cLim <= 8) {
+  if (maxD2 <= 4 && rem <= (maxD2 <= 3 ? 7 : 6)) {
+    const tbl = cornerG1[maxD2 < 2 ? 0 : maxD2 - 2], twRaw = twistConj[(twSym << 4) | SYM_INV[fSym]];
     if (tm & 1) {
-      const pk1 = cpRawToSym[cp], i1 = (pk1 >> 4) * 2187 + twistConj[(tw << 4) | (pk1 & 15)];
-      if (((cornerDist[i1 >> 1] >> ((i1 & 1) << 2)) & 15) > cLim) {
+      const pk1 = cpRawToSym[cp], i1 = (pk1 >> 4) * 2187 + twistConj[(twRaw << 4) | (pk1 & 15)];
+      if (((tbl[i1 >> 1] >> ((i1 & 1) << 2)) & 15) > rem) {
         tm &= 2;
         if (tm === 0) return;
       }
     }
     if (tm === 2) {
-      const pk2 = cpRawToSym[cpLeftM2[curBIdx * 40320 + cp]], i2 = (pk2 >> 4) * 2187 + twistConj[(tw << 4) | (pk2 & 15)];
-      if (((cornerDist[i2 >> 1] >> ((i2 & 1) << 2)) & 15) > cLim) return;
+      const pk2 = cpRawToSym[cpLeftM2[curBIdx * 40320 + cp]], i2 = (pk2 >> 4) * 2187 + twistConj[(twRaw << 4) | (pk2 & 15)];
+      if (((tbl[i2 >> 1] >> ((i2 & 1) << 2)) & 15) > rem) return;
     }
   }
 
-  const fBase = fCls * 18, sBase = fSym * 18, twBase = tw * 18, rem1 = rem - 1;
+  const fBase = fCls * 18, twBase = twSym * 18, rem1 = rem - 1;
   if (rem1 === 0) {
     gNodes++;
-    const cpBase = cp * 18, vOff = lf * 8, vLen = NON_G1_LEN[lf];
+    const cpBase = cp * 18, vOff = lf * 8, smOff = (fSym * 7 + lf) * 8, vLen = NON_G1_LEN[lf];
     for (let i = 0; i < vLen; i++) {
+      const sm = SYM_NG1_SM[smOff + i];
+      if (twistMove[twBase + sm] !== 0) continue;
+      if ((fsSymMove[fBase + sm] >> 4) !== 0) continue;
       const m = NON_G1_VALID[vOff + i];
-      if (twistMove[twBase + m] !== 0) continue;
-      if ((fsSymMove[fBase + SYM_MOVE[sBase + m]] >> 4) !== 0) continue;
       p1Path[depth] = m;
       checkG1Leaf(depth + 1, cpMove18[cpBase + m], MOVE_FACE[m], tm);
       if (depth + 1 > curMaxD1) return;
@@ -869,23 +835,25 @@ function p1Dfs(fCls, fSym, tw, cp, rem, lf, depth, tm) {
     return;
   }
 
-  if ((gNodes += 2) > gNodeLimit) return;
-  const cpBase = cp * 18, vOff = lf * 18, vLen = VALID_LEN[lf];
+  if ((gNodes += 2) > gNodeLimit || (gNodes >= gNextChk && checkEmergency())) return;
+  const cpBase = cp * 18, vOff = lf * 18, smOff = (fSym * 7 + lf) * 18, vLen = VALID_LEN[lf];
 
   if (rem1 <= 5) {
     for (let i = 0; i < vLen; i++) {
-      const m = VALID_MOVES[vOff + i], nTw = twistMove[twBase + m];
-      if (twistDist[nTw] > rem1) continue;
-      const nFs = fsSymMove[fBase + SYM_MOVE[sBase + m]], nCls = nFs >> 4;
-      if (fsSymDist[nCls] > rem1 || (nCls === 0 && nTw === 0)) continue;
-      const nSym = SYM_MUL[((nFs & 15) << 4) | fSym];
+      const sm = SYM_VAL_SM[smOff + i], nTw0 = twistMove[twBase + sm];
+      if (twistDist[nTw0] > rem1) continue;
+      const nFs = fsSymMove[fBase + sm], nCls = nFs >> 4;
+      if (fsSymDist[nCls] > rem1) continue;
+      const ds = nFs & 15, nTw = twistConj[(nTw0 << 4) | ds];
       if (rem1 >= 4) {
-        const h = Math.imul(nCls * 2187 + twistConj[(nTw << 4) | nSym], 0x9e3779b1) >>> 0;
-        const bm = (1 << (h & 31)) | (1 << ((h >>> 5) & 31)) | (1 << ((h >>> 10) & 31));
+        const h = Math.imul(nCls * 2187 + nTw, 0x9e3779b1) >>> 0;
+        const bm = (1 << h) | (1 << (h >>> 5)) | (1 << (h >>> 10));
         if (rem1 === 4 ? (p1Bloom4[h >>> 22] & bm) !== bm : (p1Bloom5[h >>> 19] & bm) !== bm) continue;
       }
+      if (nCls === 0 && nTw === 0) continue;
+      const m = VALID_MOVES[vOff + i];
       p1Path[depth] = m;
-      p1Dfs(nCls, nSym, nTw, cpMove18[cpBase + m], rem1, MOVE_FACE[m], depth + 1, tm);
+      p1Dfs(nCls, SYM_MUL[(ds << 4) | fSym], nTw, cpMove18[cpBase + m], rem1, MOVE_FACE[m], depth + 1, tm);
       if (gNodes > gNodeLimit || depth + rem > curMaxD1) return;
     }
     return;
@@ -893,16 +861,16 @@ function p1Dfs(fCls, fSym, tw, cp, rem, lf, depth, tm) {
 
   if (rem1 === 6) {
     for (let i = 0; i < vLen; i++) {
-      const m = VALID_MOVES[vOff + i], nFs = fsSymMove[fBase + SYM_MOVE[sBase + m]], nCls = nFs >> 4;
+      const sm = SYM_VAL_SM[smOff + i], nFs = fsSymMove[fBase + sm], nCls = nFs >> 4;
       if (fsSymDist[nCls] > 6) continue;
-      const nTw = twistMove[twBase + m];
-      if (nCls === 0 && nTw === 0) continue;
-      const nSym = SYM_MUL[((nFs & 15) << 4) | fSym];
-      const h = Math.imul(nCls * 2187 + twistConj[(nTw << 4) | nSym], 0x9e3779b1) >>> 0;
-      const bm = (1 << (h & 31)) | (1 << ((h >>> 5) & 31)) | (1 << ((h >>> 10) & 31));
+      const ds = nFs & 15, nTw = twistConj[(twistMove[twBase + sm] << 4) | ds];
+      const h = Math.imul(nCls * 2187 + nTw, 0x9e3779b1) >>> 0;
+      const bm = (1 << h) | (1 << (h >>> 5)) | (1 << (h >>> 10));
       if ((p1Bloom6[h >>> 16] & bm) !== bm) continue;
+      if (nCls === 0 && nTw === 0) continue;
+      const m = VALID_MOVES[vOff + i];
       p1Path[depth] = m;
-      p1Dfs(nCls, nSym, nTw, cpMove18[cpBase + m], 6, MOVE_FACE[m], depth + 1, tm);
+      p1Dfs(nCls, SYM_MUL[(ds << 4) | fSym], nTw, cpMove18[cpBase + m], 6, MOVE_FACE[m], depth + 1, tm);
       if (gNodes > gNodeLimit || depth + 7 > curMaxD1) return;
     }
     return;
@@ -910,15 +878,15 @@ function p1Dfs(fCls, fSym, tw, cp, rem, lf, depth, tm) {
 
   if (rem1 === 7) {
     for (let i = 0; i < vLen; i++) {
-      const m = VALID_MOVES[vOff + i], nFs = fsSymMove[fBase + SYM_MOVE[sBase + m]], nCls = nFs >> 4;
-      const nTw = twistMove[twBase + m];
-      if (nCls === 0 && nTw === 0) continue;
-      const nSym = SYM_MUL[((nFs & 15) << 4) | fSym];
-      const h = Math.imul(nCls * 2187 + twistConj[(nTw << 4) | nSym], 0x9e3779b1) >>> 0;
-      const bm = (1 << (h & 31)) | (1 << ((h >>> 5) & 31)) | (1 << ((h >>> 10) & 31));
+      const sm = SYM_VAL_SM[smOff + i], nFs = fsSymMove[fBase + sm], nCls = nFs >> 4;
+      const ds = nFs & 15, nTw = twistConj[(twistMove[twBase + sm] << 4) | ds];
+      const h = Math.imul(nCls * 2187 + nTw, 0x9e3779b1) >>> 0;
+      const bm = (1 << h) | (1 << (h >>> 5)) | (1 << (h >>> 10));
       if ((p1Bloom7[h >>> 13] & bm) !== bm) continue;
+      if (nCls === 0 && nTw === 0) continue;
+      const m = VALID_MOVES[vOff + i];
       p1Path[depth] = m;
-      p1Dfs(nCls, nSym, nTw, cpMove18[cpBase + m], 7, MOVE_FACE[m], depth + 1, tm);
+      p1Dfs(nCls, SYM_MUL[(ds << 4) | fSym], nTw, cpMove18[cpBase + m], 7, MOVE_FACE[m], depth + 1, tm);
       if (gNodes > gNodeLimit || depth + 8 > curMaxD1) return;
     }
     return;
@@ -926,24 +894,26 @@ function p1Dfs(fCls, fSym, tw, cp, rem, lf, depth, tm) {
 
   if (rem1 === 8) {
     for (let i = 0; i < vLen; i++) {
-      const m = VALID_MOVES[vOff + i], nFs = fsSymMove[fBase + SYM_MOVE[sBase + m]], nCls = nFs >> 4;
-      const nTw = twistMove[twBase + m];
-      const nSym = SYM_MUL[((nFs & 15) << 4) | fSym];
-      const idx = nCls * 2187 + twistConj[(nTw << 4) | nSym];
-      if ((p1Le8[idx >>> 5] & (1 << (idx & 31))) === 0 || (nCls === 0 && nTw === 0)) continue;
+      const sm = SYM_VAL_SM[smOff + i], nFs = fsSymMove[fBase + sm], nCls = nFs >> 4;
+      const ds = nFs & 15, nTw = twistConj[(twistMove[twBase + sm] << 4) | ds];
+      const idx = nCls * 2187 + nTw;
+      if ((p1Le8[idx >>> 5] & (1 << idx)) === 0) continue;
+      if (nCls === 0 && nTw === 0) continue;
+      const m = VALID_MOVES[vOff + i];
       p1Path[depth] = m;
-      p1Dfs(nCls, nSym, nTw, cpMove18[cpBase + m], 8, MOVE_FACE[m], depth + 1, tm);
+      p1Dfs(nCls, SYM_MUL[(ds << 4) | fSym], nTw, cpMove18[cpBase + m], 8, MOVE_FACE[m], depth + 1, tm);
       if (gNodes > gNodeLimit || depth + 9 > curMaxD1) return;
     }
     return;
   }
 
   for (let i = 0; i < vLen; i++) {
-    const m = VALID_MOVES[vOff + i], nFs = fsSymMove[fBase + SYM_MOVE[sBase + m]], nCls = nFs >> 4;
-    const nTw = twistMove[twBase + m];
+    const sm = SYM_VAL_SM[smOff + i], nFs = fsSymMove[fBase + sm], nCls = nFs >> 4;
+    const ds = nFs & 15, nTw = twistConj[(twistMove[twBase + sm] << 4) | ds];
     if (nCls === 0 && nTw === 0) continue;
+    const m = VALID_MOVES[vOff + i];
     p1Path[depth] = m;
-    p1Dfs(nCls, SYM_MUL[((nFs & 15) << 4) | fSym], nTw, cpMove18[cpBase + m], rem1, MOVE_FACE[m], depth + 1, tm);
+    p1Dfs(nCls, SYM_MUL[(ds << 4) | fSym], nTw, cpMove18[cpBase + m], rem1, MOVE_FACE[m], depth + 1, tm);
     if (gNodes > gNodeLimit || depth + rem > curMaxD1) return;
   }
 }
@@ -958,8 +928,9 @@ function solveFallback(st) {
       const V = st.views[v];
       curV = V; curAx = v % 3; curInv = (v / 3) | 0;
       const pk = fsRawToSym[(getSlice(V) << 11) | getFlip(V)], cls = pk >> 4, si = pk & 15, tw = getTwist(V);
-      if (getP1Idx(cls * 2187 + twistConj[(tw << 4) | si]) > d1) continue;
-      p1Dfs(cls, si, tw, getPerm8(V, 0), d1, 6, 0, 1);
+      const twSym = twistConj[(tw << 4) | si];
+      if (getP1Idx(cls * 2187 + twSym) > d1) continue;
+      p1Dfs(cls, si, twSym, getPerm8(V, 0), d1, 6, 0, 1);
     }
   }
   gNodeLimit = saved;
@@ -990,6 +961,7 @@ function dfsB(bCur, lf) {
       const m = NON_G1_CW[idx], f = MOVE_FACE[m];
       if (lf < 6 && (f === lf || f === lf - 3)) continue;
       gNodes += curD1Max === 7 ? 1 : 2;
+      if (gNodes >= gNextChk && checkEmergency()) return;
       const M = MOVE_CUBE[m];
       let fl = 0, bm = 0;
       for (let i = 0; i < 12; i++) {
@@ -998,21 +970,20 @@ function dfsB(bCur, lf) {
         if (i < 11) fl = (fl << 1) | (M[28 + p] ^ bCubieStack[src + 28 + i]);
       }
       const pk = fsRawToSym[(maskToSl[bm] << 11) | fl], cls = pk >> 4, si = pk & 15;
-      if (fsSymDist[cls] > curD1Max) continue;
       let tw = 0;
       for (let i = 0; i < 7; i++) {
         const p = bCubieStack[src + i], o = M[8 + p] + bCubieStack[src + 8 + i];
         tw = tw * 3 + (o >= 3 ? o - 3 : o);
       }
-      if (twistDist[tw] > curD1Max) continue;
+      const twSym = twistConj[(tw << 4) | si];
       let startD = curD1Min;
       if (curD1Max === 7) {
-        const h = Math.imul(cls * 2187 + twistConj[(tw << 4) | si], 0x9e3779b1) >>> 0;
-        const bmask = (1 << (h & 31)) | (1 << ((h >>> 5) & 31)) | (1 << ((h >>> 10) & 31));
+        const h = Math.imul(cls * 2187 + twSym, 0x9e3779b1) >>> 0;
+        const bmask = (1 << h) | (1 << (h >>> 5)) | (1 << (h >>> 10));
         if ((p1Bloom7[h >>> 13] & bmask) !== bmask) continue;
         if ((p1Bloom6[h >>> 16] & bmask) !== bmask && startD < 7) startD = 7;
       } else if (curD1Min <= 8) {
-        const h = getP1Idx(cls * 2187 + twistConj[(tw << 4) | si]);
+        const h = getP1Idx(cls * 2187 + twSym);
         if (h > curD1Max) continue;
         if (h > startD) startD = h;
       }
@@ -1025,7 +996,7 @@ function dfsB(bCur, lf) {
       const cp0 = getPerm8(curV, 0);
       for (let d1 = startD; d1 <= endD; d1++) {
         if (d1 > curMaxD1) break;
-        p1Dfs(cls, si, tw, cp0, d1, 6, 0, 3);
+        p1Dfs(cls, si, twSym, cp0, d1, 6, 0, 3);
         if (gNodes > gNodeLimit) return;
       }
     }
@@ -1049,13 +1020,13 @@ function runViewShell(st, v, bTarget, d1Min, d1Max) {
   if (bTarget === 0) {
     const V = st.views[v];
     curV = V; curBIdx = 0;
-    const pk = fsRawToSym[(getSlice(V) << 11) | getFlip(V)], cls = pk >> 4, si = pk & 15, tw = getTwist(V);
-    const h = getP1Idx(cls * 2187 + twistConj[(tw << 4) | si]);
+    const pk = fsRawToSym[(getSlice(V) << 11) | getFlip(V)], cls = pk >> 4, si = pk & 15, twSym = twistConj[(getTwist(V) << 4) | si];
+    const h = getP1Idx(cls * 2187 + twSym);
     if (h > d1Max) return;
     const cp0 = getPerm8(V, 0), startD = h > d1Min ? h : d1Min, endD = d1Max < curMaxD1 ? d1Max : curMaxD1;
     for (let d1 = startD; d1 <= endD; d1++) {
       if (d1 > curMaxD1) break;
-      p1Dfs(cls, si, tw, cp0, d1, 6, 0, 1);
+      p1Dfs(cls, si, twSym, cp0, d1, 6, 0, 1);
       if (gNodes > gNodeLimit) return;
     }
     return;
@@ -1069,7 +1040,7 @@ const SHELLS = [
   [0,0,8,2e6],[0,9,9,2e6],[1,1,8,2e6],[2,2,8,2e6],[0,10,10,2e6],[1,9,9,2e6],[3,3,8,2e6],[0,11,11,4e6],[1,10,10,4e6],[2,9,9,4e6],
   [1,11,11,4e6],[2,10,10,4e6],[3,9,9,4e6],[4,4,8,4e6],[0,12,12,4e6],
   [1,12,12,20e6],[4,9,9,20e6],[3,10,10,20e6],[2,11,11,20e6],[5,5,8,20e6],[0,13,13,20e6],
-  [1,13,13,60e6],[6,6,7,24e6],[2,12,12,60e6],[3,11,11,60e6],[4,10,10,60e6],[5,9,9,60e6],[6,8,8,60e6],[0,14,14,60e6],
+  [1,13,13,60e6],[2,12,12,60e6],[6,6,7,24e6],[3,11,11,60e6],[4,10,10,60e6],[5,9,9,60e6],[0,14,14,60e6],[6,8,8,60e6],
   [1,14,14,60e6],[2,13,13,60e6],[3,12,12,60e6],[4,11,11,60e6],[5,10,10,60e6],
 ];
 
@@ -1086,21 +1057,25 @@ function solveAll(cubes) {
     return { orig, views: [orig, conjAxis(1, orig), conjAxis(2, orig), inv, conjAxis(1, inv), conjAxis(2, inv)], best: null, bestLen: 25 };
   });
 
-  // 1. Fallback + Rounds A & B (b + d1 <= 12) on every cube
-  for (const st of states) {
-    solveFallback(st);
-    for (let si = 0; si < 15; si++) {
-      if (st.bestLen <= (si < 10 ? 14 : 15)) break;
-      for (let v = 0; v < 6; v++) execView(st, si, v, 1e12);
+  // 0. Anytime guarantee: fast valid solution on every cube before any deep search
+  gNextChk = 1e15;
+  for (const st of states) solveFallback(st);
+
+  // 1. Rounds A & B (b + d1 <= 12) shell-major so anytime quality improves evenly across all cubes
+  gNextChk = 131072;
+  for (let si = 0; si < 15 && !gAbort; si++) {
+    for (const st of states) {
+      if (gAbort || st.bestLen <= (si < 10 ? 14 : 15)) continue;
+      for (let v = 0; v < 6 && !gAbort; v++) execView(st, si, v, 1e12);
     }
   }
 
-  // 2. Deterministic weighted node budget over Rounds C, D, E (wall-time calibrated for Docker Node 22)
-  const BUDGET = 132_000_000;
-  gNodes = 0;
+  // 2. Deterministic weighted node budget over Rounds C, D, E (calibrated for <=33s Docker / <=50s busy gVisor + 53s emergency guard)
+  const BUDGET = 136_000_000;
+  gNodes = 0; gNextChk = 131072;
   const totalSteps = SHELLS.length * 6;
   const nextStep = new Int32Array(states.length).fill(15 * 6);
-  while (gNodes < BUDGET) {
+  while (gNodes < BUDGET && !gAbort) {
     let pick = -1, bestPrio = -1e9;
     for (let i = 0; i < states.length; i++) {
       const ns = nextStep[i], len = states[i].bestLen;
@@ -1108,7 +1083,7 @@ function solveAll(cubes) {
       const si = (ns / 6) | 0;
       if (si >= 29 && len <= 17) continue;
       const tier = si <= 20 ? (len >= 19 ? 12000 : len === 18 ? 11000 : len === 17 ? 9000 : 6000)
-        : si <= 22 ? (len >= 19 ? 10500 : len === 18 ? 9500 : len === 17 ? 6000 : 3500)
+        : si <= 23 ? (len >= 19 ? 10500 : len === 18 ? 9500 : len === 17 ? 6000 : 3500)
         : si <= 26 ? (len >= 19 ? 9500 : len === 18 ? 8500 : len === 17 ? 5200 : 2500)
         : si <= 28 ? (len >= 19 ? 9200 : len === 18 ? 7800 : len === 17 ? 4500 : 2000)
         : (len >= 19 ? 6500 : 3500);

@@ -2,7 +2,8 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const T_START = performance.now();
-const EMERGENCY_MS = 53_000;
+const COARSE_MS = 45_500;
+const EMERGENCY_MS = 55_000;
 
 const FACES = 'URFDLB';
 const BASIC_CP = [[3,0,1,2,4,5,6,7],[4,1,2,0,7,5,6,3],[1,5,2,3,0,4,6,7],[0,1,2,3,5,6,7,4],[0,2,6,3,4,1,5,7],[0,1,3,7,4,5,2,6]];
@@ -1064,18 +1065,25 @@ function solveAll(cubes) {
   // 1. Rounds A & B (b + d1 <= 12) shell-major so anytime quality improves evenly across all cubes
   gNextChk = 131072;
   for (let si = 0; si < 15 && !gAbort; si++) {
+    if (si === 10 && performance.now() - T_START >= COARSE_MS) return states.map((s) => s.best ?? []);
     for (const st of states) {
       if (gAbort || st.bestLen <= (si < 10 ? 14 : 15)) continue;
       for (let v = 0; v < 6 && !gAbort; v++) execView(st, si, v, 1e12);
     }
   }
 
-  // 2. Deterministic weighted node budget over Rounds C, D, E (calibrated for <=33s Docker / <=50s busy gVisor + 53s emergency guard)
+  // 2. Deterministic weighted node budget over Rounds C, D, E (coarse round-boundary guard + 55s last-resort node guard)
   const BUDGET = 136_000_000;
+  const COARSE_STEP = (BUDGET / 6) | 0;
   gNodes = 0; gNextChk = 131072;
   const totalSteps = SHELLS.length * 6;
   const nextStep = new Int32Array(states.length).fill(15 * 6);
+  let nextCoarse = COARSE_STEP;
   while (gNodes < BUDGET && !gAbort) {
+    if (gNodes >= nextCoarse) {
+      while (gNodes >= nextCoarse) nextCoarse += COARSE_STEP;
+      if (performance.now() - T_START >= COARSE_MS) break;
+    }
     let pick = -1, bestPrio = -1e9;
     for (let i = 0; i < states.length; i++) {
       const ns = nextStep[i], len = states[i].bestLen;
